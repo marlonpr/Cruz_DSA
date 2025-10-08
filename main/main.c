@@ -21,6 +21,15 @@
 
 
 
+//#define DEBOUNCE_MS 50   // 50 ms debounce
+
+static TickType_t press_start[3] = {0,0,0};  // BTN_MENU=0, BTN_UP=1, BTN_DOWN=2
+static TickType_t menu_press_start = 0;      // entering menu
+static TickType_t menu_exit_hold_start = 0;  // exiting menu
+
+
+
+
 // ------------------- Color struct -------------------
 typedef struct {
     uint8_t r;
@@ -49,10 +58,36 @@ static const Color CAL_COLOR_RED   = {255,0,0};
 static const Color CAL_COLOR_GREEN = {0,255,0};
 static const Color CAL_COLOR_AMBER = {255,128,0};
 
+
+
+
+//----------------------------BUTTONS FOR SQUARE CROSS--------------------
+static bool edit_mode = false;
+static int selected_day = 1;
+static TickType_t blink_last = 0;
+static bool blink_visible = true;
+static int blink_interval_ms = 300;
+static int64_t edit_start_time = 0;
+static day_state_t edit_colors[] = { COLOR_RED, COLOR_GREEN, COLOR_AMBER, COLOR_NONE };
+static int edit_color_index = 0;
+
+
+
+
+
+
+
+
+
+
 // ------------------- External pixel function -------------------
 extern void set_pixel(int x, int y, int r, int g, int b);
 extern void clear_back_buffer(void);
 extern void swap_buffers(void);
+
+
+
+
 
 // ------------------- Utility -------------------
 Color get_day_color(int day)
@@ -159,6 +194,50 @@ void calendar_init(void)
 
 
 
+// Draw or erase border for selected day
+void toggle_blink_border(int day, bool visible)
+{
+    Color border_color = {255, 255, 255}; // white
+    Color off_color    = {0, 0, 0}; // same as gray background
+
+    int x0 = 0, y0 = 0;
+
+    // --- find coordinates of day in cross layout ---
+    for (int r = 0; r < TOTAL_ROWS; r++) {
+        int count = days_in_row[r];
+        int start_day = start_day_row[r];
+
+        if (r == 6 && day == 31) { // special position top-right
+            x0 = VIRT_WIDTH - CELL_W - 1;
+            y0 = 0;
+            break;
+        }
+
+        if (day >= start_day && day < start_day + count) {
+            int i = day - start_day;
+            int row_width = count * CELL_W + (count - 1) * CELL_SP;
+            int offset_x = (VIRT_WIDTH - row_width) / 2;
+            x0 = offset_x + i * (CELL_W + CELL_SP);
+
+            int total_height = 6 * CELL_H + 6 * CELL_SP;
+            int offset_y = (VIRT_HEIGHT - total_height) / 2;
+            y0 = offset_y + r * (CELL_H + CELL_SP);
+            break;
+        }
+    }
+
+    Color c = visible ? border_color : off_color;
+
+    // --- draw thin 1-pixel border only ---
+    for (int x = x0; x < x0 + CELL_W; x++) {
+        set_pixel(x, y0, c.r, c.g, c.b);
+        set_pixel(x, y0 + CELL_H - 1, c.r, c.g, c.b);
+    }
+    for (int y = y0; y < y0 + CELL_H; y++) {
+        set_pixel(x0, y, c.r, c.g, c.b);
+        set_pixel(x0 + CELL_W - 1, y, c.r, c.g, c.b);
+    }
+}
 
 
 
@@ -309,6 +388,36 @@ static void init_buttons(void)
     gpio_isr_handler_add(PIN_DOWN, button_isr_handler, (void*)(uint32_t)BTN_DOWN);
 }
 
+void draw_display()
+{
+    clear_back_buffer();
+	//draw_text(20, 22, "HELLO", 255, 0, 0);  // temp in red
+	    
+	    
+/*
+
+	calendar_init();
+	
+	mark_day(1, "red");
+	mark_day(5, "green");
+	mark_day(10, "amber");   // amber day
+	mark_day(15, "red");
+	mark_day(20, "green");
+	mark_day(31, "amber");   // special day in top-right
+*/
+	
+	
+	
+	draw_calendar_cross();
+	
+	if (edit_mode)
+		toggle_blink_border(selected_day, blink_visible);
+
+    swap_buffers();
+    
+ 
+}
+
 
 
 
@@ -328,173 +437,147 @@ static menu_state_t menu_state = MENU_IDLE;
 static int brightness_level = 5; // 1–10
 static ds3231_time_t tmp_time;   // temporary time editing
 
-static void handle_menu_button(button_t btn, ds3231_dev_t *rtc)
+static void handle_menu_button(button_t btn)
 {
-    
-    switch (menu_state)
+    if (!edit_mode)
     {
-        case MENU_IDLE:
-            if (btn == BTN_MENU) {
-				ESP_ERROR_CHECK(ds3231_get_time(rtc, &tmp_time));
-				menu_state = MENU_BRIGHTNESS;
-				stop_flag = true;
-			    menu_active = 1;
-			    last_button_time = esp_timer_get_time();  // start inactivity timer
-			    printf("Menu entered\n");
-			}
+        // DO NOT ENTER EDIT MODE HERE
+        // Only set the press timestamp in the task loop
+        return;
+    }
+
+    // Inside edit mode: handle UP/DOWN/MENU press to change colors / move selection
+    edit_start_time = esp_timer_get_time(); // reset timeout timer each press
+
+    switch(btn)
+    {
+        case BTN_MENU:
+            edit_color_index = (edit_color_index + 1) % (sizeof(edit_colors)/sizeof(edit_colors[0]));
+            day_states[selected_day] = edit_colors[edit_color_index];
+            printf("Day %d color -> %d\n", selected_day, edit_colors[edit_color_index]);
             break;
 
-        case MENU_BRIGHTNESS:
-            if (btn == BTN_UP && brightness_level < 10) brightness_level++;
-            if (btn == BTN_DOWN && brightness_level > 1) brightness_level--;
-            //set_global_brightness(brightness_level * 10);
-            if (btn == BTN_MENU) menu_state = MENU_HOUR;
+        case BTN_UP:
+            toggle_blink_border(selected_day, false);
+            selected_day--;
+            if (selected_day < 1) selected_day = 31;
+            toggle_blink_border(selected_day, true);
             break;
 
-        case MENU_HOUR:
-            if (btn == BTN_UP) tmp_time.hour = (tmp_time.hour + 1) % 24;
-            if (btn == BTN_DOWN) tmp_time.hour = (tmp_time.hour + 23) % 24;
-            if (btn == BTN_MENU) menu_state = MENU_MINUTE;
+        case BTN_DOWN:
+            toggle_blink_border(selected_day, false);
+            selected_day++;
+            if (selected_day > 31) selected_day = 1;
+            toggle_blink_border(selected_day, true);
             break;
-
-        case MENU_MINUTE:
-            if (btn == BTN_UP) tmp_time.minute = (tmp_time.minute + 1) % 60;
-            if (btn == BTN_DOWN) tmp_time.minute = (tmp_time.minute + 59) % 60;
-            if (btn == BTN_MENU) menu_state = MENU_DAY;
-            break;
-
-		case MENU_DAY:
-		    if (btn == BTN_UP) tmp_time.day = (tmp_time.day % 31) + 1;
-		    if (btn == BTN_DOWN) tmp_time.day = ((tmp_time.day + 29) % 31) + 1;
-		    tmp_time.day_of_week = calculate_weekday(tmp_time.day, tmp_time.month, tmp_time.year);
-		    if (btn == BTN_MENU) menu_state = MENU_MONTH;
-		    break;
-		
-		case MENU_MONTH:
-		    if (btn == BTN_UP) tmp_time.month = (tmp_time.month % 12) + 1;
-		    if (btn == BTN_DOWN) tmp_time.month = ((tmp_time.month + 10) % 12) + 1;
-		    tmp_time.day_of_week = calculate_weekday(tmp_time.day, tmp_time.month, tmp_time.year);
-		    if (btn == BTN_MENU) menu_state = MENU_YEAR;
-		    break;
-		
-		case MENU_YEAR:
-		    if (btn == BTN_UP) tmp_time.year++;
-		    if (btn == BTN_DOWN && tmp_time.year > 2000) tmp_time.year--;
-		    tmp_time.day_of_week = calculate_weekday(tmp_time.day, tmp_time.month, tmp_time.year);
-		    if (btn == BTN_MENU) {
-		        tmp_time.second = 0;
-				ESP_ERROR_CHECK(ds3231_set_time(rtc, &tmp_time));
-				save_brightness(brightness_level);  // <--- save here			
-                menu_active = 0;
-                printf("Menu end -> exiting\n");				
-		        menu_state = MENU_IDLE;
-				stop_flag = false;
-				set_global_brightness(brightness_level * 10);		
-		    }
-		    break;
     }
 }
 
+
+
+
+
+
+
 static void menu_task(void *arg)
 {
-    ds3231_dev_t *rtc = (ds3231_dev_t *)arg;
-
-    static TickType_t press_start[3] = {0,0,0}; 
-    static button_t last_btn = -1;
-    static TickType_t repeat_time = 0;
-    bool menu_entering = false; 
-    bool ignore_release = false; // ✅ new flag
-
     while(1)
     {
-        button_t btn;
         TickType_t now = xTaskGetTickCount();
+        button_t btn;
 
-        if (xQueueReceive(button_queue, &btn, pdMS_TO_TICKS(10))) 
+        // -------------------- Handle button queue --------------------
+        if (xQueueReceive(button_queue, &btn, pdMS_TO_TICKS(10)))
         {
-            // Debounce
+            // --- Debounce ---
             if ((now - press_start[btn]) < pdMS_TO_TICKS(DEBOUNCE_MS))
-                continue;
-
+                goto skip_button; // ignore too fast press
             press_start[btn] = now;
-            last_btn = btn;
-            repeat_time = now + pdMS_TO_TICKS(REPEAT_DELAY);
 
-            if (!menu_active) {
-                // Require 1s hold to enter menu
-                if (btn == BTN_MENU) {
-                    menu_entering = true;
-                }
-            } else {
-                // Inside menu
-                if (!(btn == BTN_MENU && ignore_release)) {
-                    handle_menu_button(btn, rtc);
-                }
+            // --- Enter menu logic only if not in edit mode ---
+            if (!edit_mode && btn == BTN_MENU)
+            {
+                if (menu_press_start == 0)
+                    menu_press_start = now; // start counting
+                // hold detection is done in loop below
+            }
+            else
+            {
+                handle_menu_button(btn); // UP/DOWN/MENU inside edit mode
+            }
+        }
+
+skip_button:
+
+        // -------------------- Enter edit mode --------------------
+        if (!edit_mode && !gpio_get_level(PIN_MENU)) // pressed (active low)
+        {
+            if (menu_press_start != 0 && (now - menu_press_start >= pdMS_TO_TICKS(2000)))
+            {
+                edit_mode = true;
+                selected_day = 1;
+                edit_color_index = 0;
+                edit_start_time = esp_timer_get_time();
+                blink_last = now;
+                blink_visible = true;
+                printf("Entered edit mode\n");
+                menu_press_start = 0; // reset
             }
         }
         else
         {
-            // Check hold for entering menu
-            if (menu_entering && !gpio_get_level(PIN_MENU)) {
-                if ((now - press_start[BTN_MENU]) >= pdMS_TO_TICKS(1000)) {
-                    handle_menu_button(BTN_MENU, rtc); // enter menu
-                    menu_entering = false;
-                    ignore_release = true; // ✅ block next release
-                    last_btn = -1;
+            menu_press_start = 0; // released → reset
+        }
+
+        // -------------------- Edit mode blinking + exit --------------------
+        if (edit_mode)
+        {
+            // blinking border
+            if (now - blink_last > pdMS_TO_TICKS(blink_interval_ms))
+            {
+                blink_last = now;
+                blink_visible = !blink_visible;
+                //toggle_blink_border(selected_day, blink_visible);
+                //swap_buffers();
+            }
+
+            // exit on 1s hold MENU
+            if (!gpio_get_level(PIN_MENU))
+            {
+                if (menu_exit_hold_start == 0)
+                    menu_exit_hold_start = now;
+                else if (now - menu_exit_hold_start >= pdMS_TO_TICKS(1000))
+                {
+                    edit_mode = false;
+                    printf("Exited edit mode\n");
+                    menu_exit_hold_start = 0;
                 }
             }
-
-			// When handling auto-repeat
-			if (menu_active && last_btn != -1 && 
-			    (now - press_start[last_btn]) >= pdMS_TO_TICKS(REPEAT_DELAY)) 
-			{
-			    if ((now - repeat_time) >= pdMS_TO_TICKS(REPEAT_RATE)) {
-			        handle_menu_button(last_btn, rtc);
-			        last_button_time = esp_timer_get_time(); // ✅ refresh timeout only on repeat
-			        repeat_time = now;
-			    }
-			}
-        }
-
-        // Reset if all released
-        if (gpio_get_level(PIN_MENU) && gpio_get_level(PIN_UP) && gpio_get_level(PIN_DOWN)) {
-            last_btn = -1;
-            menu_entering = false;
-            ignore_release = false; // ✅ clear block when all buttons released
-        }
-
-        // Timeout exit
-        if (menu_active) {
-            int64_t now_us = esp_timer_get_time();
-            if((now_us - last_button_time > MENU_TIMEOUT_US) && menu_state != MENU_YEAR)  
+            else
             {
-                menu_active = 0;
-                printf("Menu timeout -> exiting\n");
-                menu_state = MENU_IDLE;
-                stop_flag = false;
+                menu_exit_hold_start = 0;
+            }
+
+            // auto exit after 10s
+            if ((esp_timer_get_time() - edit_start_time) > 10 * 1000000LL)
+            {
+                edit_mode = false;
+                printf("Edit timeout -> exit\n");
             }
         }
-        
-        
-        
-        
-        
-    uint8_t buf[BUF_SIZE];
 
-  
-        int len = uart_read_bytes(UART_NUM, buf, BUF_SIZE-1, pdMS_TO_TICKS(100));
+        // -------------------- UART --------------------
+        uint8_t buf[BUF_SIZE];
+        int len = uart_read_bytes(UART_NUM, buf, BUF_SIZE-1, pdMS_TO_TICKS(10));
         if(len > 0)
         {
             buf[len] = '\0';
-
             int day;
             char color[16];
             if(sscanf((char*)buf, "%d %15s", &day, color) == 2)
             {
                 mark_day(day,color);
-                //draw_display(); // update panel immediately
-
-                // Echo confirmation
+                draw_display();
                 char reply[32];
                 int n = snprintf(reply,sizeof(reply),"Day %d -> %s\n", day,color);
                 uart_write_bytes(UART_NUM, reply, n);
@@ -504,17 +587,25 @@ static void menu_task(void *arg)
                 uart_write_bytes(UART_NUM,"Invalid command\n",16);
             }
         }
-        //vTaskDelay(pdMS_TO_TICKS(10));
-    
-        
-        
-        
-        
-        
 
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(10)); // loop delay
     }
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 static ds18b20_t sensor;
 
@@ -554,32 +645,6 @@ const char *meses[] = {
     "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE"
 };
 
-void draw_display(display_mode_t mode, ds3231_time_t *time)
-{
-    clear_back_buffer();
-	//draw_text(20, 22, "HELLO", 255, 0, 0);  // temp in red
-	    
-	    
-/*
-
-	calendar_init();
-	
-	mark_day(1, "red");
-	mark_day(5, "green");
-	mark_day(10, "amber");   // amber day
-	mark_day(15, "red");
-	mark_day(20, "green");
-	mark_day(31, "amber");   // special day in top-right
-*/
-	
-	
-	
-	draw_calendar_cross();
-
-    swap_buffers();
-    
- 
-}
 
 
 
@@ -779,7 +844,9 @@ void app_main(void)
 
 	init_nvs_brightness();
 	brightness_level = load_brightness();
-	set_global_brightness(brightness_level * 10);
+	//set_global_brightness(brightness_level * 10);
+	
+	set_global_brightness(3 * 10);
 
 
     ds3231_dev_t rtc;
@@ -852,6 +919,159 @@ void app_main(void)
 
 
 
+
+
+//----------------------------------------------------MENU TASK RELOJ---------------------------
+/*
+ds3231_dev_t *rtc = (ds3231_dev_t *)arg;
+
+    static TickType_t press_start[3] = {0,0,0}; 
+    static button_t last_btn = -1;
+    static TickType_t repeat_time = 0;
+    bool menu_entering = false; 
+    bool ignore_release = false; // ✅ new flag
+
+    while(1)
+    {
+        button_t btn;
+        TickType_t now = xTaskGetTickCount();
+
+        if (xQueueReceive(button_queue, &btn, pdMS_TO_TICKS(10))) 
+        {
+            // Debounce
+            if ((now - press_start[btn]) < pdMS_TO_TICKS(DEBOUNCE_MS))
+                continue;
+
+            press_start[btn] = now;
+            last_btn = btn;
+            repeat_time = now + pdMS_TO_TICKS(REPEAT_DELAY);
+
+            if (!menu_active) {
+                // Require 1s hold to enter menu
+                if (btn == BTN_MENU) {
+                    menu_entering = true;
+                }
+            } else {
+                // Inside menu
+                if (!(btn == BTN_MENU && ignore_release)) {
+                    handle_menu_button(btn, rtc);
+                }
+            }
+        }
+        else
+        {
+            // Check hold for entering menu
+            if (menu_entering && !gpio_get_level(PIN_MENU)) {
+                if ((now - press_start[BTN_MENU]) >= pdMS_TO_TICKS(1000)) {
+                    handle_menu_button(BTN_MENU, rtc); // enter menu
+                    menu_entering = false;
+                    ignore_release = true; // ✅ block next release
+                    last_btn = -1;
+                }
+            }
+
+			// When handling auto-repeat
+			if (menu_active && last_btn != -1 && 
+			    (now - press_start[last_btn]) >= pdMS_TO_TICKS(REPEAT_DELAY)) 
+			{
+			    if ((now - repeat_time) >= pdMS_TO_TICKS(REPEAT_RATE)) {
+			        handle_menu_button(last_btn, rtc);
+			        last_button_time = esp_timer_get_time(); // ✅ refresh timeout only on repeat
+			        repeat_time = now;
+			    }
+			}
+        }
+
+        // Reset if all released
+        if (gpio_get_level(PIN_MENU) && gpio_get_level(PIN_UP) && gpio_get_level(PIN_DOWN)) {
+            last_btn = -1;
+            menu_entering = false;
+            ignore_release = false; // ✅ clear block when all buttons released
+        }
+
+        // Timeout exit
+        if (menu_active) {
+            int64_t now_us = esp_timer_get_time();
+            if((now_us - last_button_time > MENU_TIMEOUT_US) && menu_state != MENU_YEAR)  
+            {
+                menu_active = 0;
+                printf("Menu timeout -> exiting\n");
+                menu_state = MENU_IDLE;
+                stop_flag = false;
+            }
+        }
+        
+        }
+*/
+
+
+
+
+//----------------------------------------------HANDLE MENU BUTTON RELOJ-------------------------------------------------
+/*
+switch (menu_state)
+    {
+        case MENU_IDLE:
+            if (btn == BTN_MENU) {
+				ESP_ERROR_CHECK(ds3231_get_time(rtc, &tmp_time));
+				menu_state = MENU_BRIGHTNESS;
+				stop_flag = true;
+			    menu_active = 1;
+			    last_button_time = esp_timer_get_time();  // start inactivity timer
+			    printf("Menu entered\n");
+			}
+            break;
+
+        case MENU_BRIGHTNESS:
+            if (btn == BTN_UP && brightness_level < 10) brightness_level++;
+            if (btn == BTN_DOWN && brightness_level > 1) brightness_level--;
+            //set_global_brightness(brightness_level * 10);
+            if (btn == BTN_MENU) menu_state = MENU_HOUR;
+            break;
+
+        case MENU_HOUR:
+            if (btn == BTN_UP) tmp_time.hour = (tmp_time.hour + 1) % 24;
+            if (btn == BTN_DOWN) tmp_time.hour = (tmp_time.hour + 23) % 24;
+            if (btn == BTN_MENU) menu_state = MENU_MINUTE;
+            break;
+
+        case MENU_MINUTE:
+            if (btn == BTN_UP) tmp_time.minute = (tmp_time.minute + 1) % 60;
+            if (btn == BTN_DOWN) tmp_time.minute = (tmp_time.minute + 59) % 60;
+            if (btn == BTN_MENU) menu_state = MENU_DAY;
+            break;
+
+		case MENU_DAY:
+		    if (btn == BTN_UP) tmp_time.day = (tmp_time.day % 31) + 1;
+		    if (btn == BTN_DOWN) tmp_time.day = ((tmp_time.day + 29) % 31) + 1;
+		    tmp_time.day_of_week = calculate_weekday(tmp_time.day, tmp_time.month, tmp_time.year);
+		    if (btn == BTN_MENU) menu_state = MENU_MONTH;
+		    break;
+		
+		case MENU_MONTH:
+		    if (btn == BTN_UP) tmp_time.month = (tmp_time.month % 12) + 1;
+		    if (btn == BTN_DOWN) tmp_time.month = ((tmp_time.month + 10) % 12) + 1;
+		    tmp_time.day_of_week = calculate_weekday(tmp_time.day, tmp_time.month, tmp_time.year);
+		    if (btn == BTN_MENU) menu_state = MENU_YEAR;
+		    break;
+		
+		case MENU_YEAR:
+		    if (btn == BTN_UP) tmp_time.year++;
+		    if (btn == BTN_DOWN && tmp_time.year > 2000) tmp_time.year--;
+		    tmp_time.day_of_week = calculate_weekday(tmp_time.day, tmp_time.month, tmp_time.year);
+		    if (btn == BTN_MENU) {
+		        tmp_time.second = 0;
+				ESP_ERROR_CHECK(ds3231_set_time(rtc, &tmp_time));
+				save_brightness(brightness_level);  // <--- save here			
+                menu_active = 0;
+                printf("Menu end -> exiting\n");				
+		        menu_state = MENU_IDLE;
+				stop_flag = false;
+				set_global_brightness(brightness_level * 10);		
+		    }
+		    break;
+    }
+*/
 
 
 
