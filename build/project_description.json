@@ -1,7 +1,7 @@
 {
     "version":            "1.2",
     "project_name":       "app-template",
-    "project_version":    "fb2ec20-dirty",
+    "project_version":    "be97364-dirty",
     "project_path":       "C:/Users/Marlon/workspace/Cruz_DSA",
     "idf_path":           "C:/esp/esp-idf-v5.5",
     "build_dir":          "C:/Users/Marlon/workspace/Cruz_DSA/build",
